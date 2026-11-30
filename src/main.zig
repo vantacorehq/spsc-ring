@@ -137,13 +137,12 @@ test "arena" {
     arena.reset();
 }
 
-pub fn main() !void {
-    const out = std.io.getStdOut().writer();
-    try out.print("spsc-ring ready\n", .{});
+pub fn main(_: std.process.Init) void {
+    std.debug.print("spsc-ring ready\n", .{});
     var rb = RingBuffer(u64, 32).init();
     _ = rb.pushSlice(&[_]u64{ 7, 8, 9 });
     while (rb.pop()) |v| {
-        try out.print("{d} ", .{v});
+        std.debug.print("{d} ", .{v});
     }
-    try out.print("\n", .{});
+    std.debug.print("\n", .{});
 }
