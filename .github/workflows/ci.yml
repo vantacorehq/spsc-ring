@@ -1,10 +1,22 @@
-name: Basic CI
+name: Zig CI
 on:
   push:
-    branches: [ main, master ]
+    branches: [main, master]
+  pull_request:
+  workflow_dispatch:
+permissions:
+  contents: read
 jobs:
-  verify:
+  test:
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
-      - run: echo "Repository verified successfully"
+      - name: Install Zig 0.13.0
+        run: |
+          curl --fail --location --retry 3 -o zig.tar.xz https://ziglang.org/download/0.13.0/zig-linux-x86_64-0.13.0.tar.xz
+          tar -xJf zig.tar.xz
+          echo "$PWD/zig-linux-x86_64-0.13.0" >> "$GITHUB_PATH"
+      - run: zig fmt --check src/main.zig
+      - run: zig test src/main.zig
+      - run: zig build-exe src/main.zig -O ReleaseSafe -femit-bin=/tmp/spsc-ring
