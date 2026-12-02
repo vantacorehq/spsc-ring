@@ -22,3 +22,6 @@ jobs:
       - run: zig test src/root.zig
       - run: zig build test
       - run: zig build
+
+      - run: zig build test -Doptimize=ReleaseFast
+      - run: zig build -Doptimize=ReleaseFast
