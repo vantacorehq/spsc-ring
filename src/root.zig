@@ -38,11 +38,16 @@ pub fn RingBuffer(comptime T: type, comptime capacity: usize) type {
 
         /// Enqueue as many items as fit and return the number accepted.
         pub fn pushSlice(self: *Self, items: []const T) usize {
-            var count: usize = 0;
-            for (items) |item| {
-                if (!self.push(item)) break;
-                count += 1;
+            if (items.len == 0) return 0;
+            const head = self.head.load(.monotonic);
+            const tail = self.tail.load(.acquire);
+            const used = head -% tail;
+            if (used >= capacity) return 0;
+            const count = @min(items.len, capacity - used);
+            for (items[0..count], 0..) |item, index| {
+                self.buffer[(head +% index) & mask] = item;
             }
+            self.head.store(head +% count, .release);
             return count;
         }
 
@@ -59,12 +64,15 @@ pub fn RingBuffer(comptime T: type, comptime capacity: usize) type {
 
         /// Dequeue up to out.len items and return the number written.
         pub fn popSlice(self: *Self, out: []T) usize {
-            var count: usize = 0;
-            while (count < out.len) {
-                const value = self.pop() orelse break;
-                out[count] = value;
-                count += 1;
+            if (out.len == 0) return 0;
+            const tail = self.tail.load(.monotonic);
+            const head = self.head.load(.acquire);
+            const available = head -% tail;
+            const count = @min(out.len, available);
+            for (0..count) |index| {
+                out[index] = self.buffer[(tail +% index) & mask];
             }
+            if (count != 0) self.tail.store(tail +% count, .release);
             return count;
         }
 
@@ -199,6 +207,17 @@ test "bulk operations preserve order and report partial progress" {
     try std.testing.expectEqual(@as(?u32, 4), rb.pop());
 }
 
+test "bulk operations cross the physical end of the ring" {
+    var rb = RingBuffer(u32, 4).init();
+    try std.testing.expectEqual(@as(usize, 3), rb.pushSlice(&.{ 1, 2, 3 }));
+    var first: [2]u32 = undefined;
+    try std.testing.expectEqual(@as(usize, 2), rb.popSlice(&first));
+    try std.testing.expectEqualSlices(u32, &.{ 1, 2 }, &first);
+    try std.testing.expectEqual(@as(usize, 3), rb.pushSlice(&.{ 4, 5, 6 }));
+    var rest: [4]u32 = undefined;
+    try std.testing.expectEqual(@as(usize, 4), rb.popSlice(&rest));
+    try std.testing.expectEqualSlices(u32, &.{ 3, 4, 5, 6 }, &rest);
+}
 test "ring cursors occupy separate cache lines" {
     const Rb = RingBuffer(u8, 8);
     var rb = Rb.init();
