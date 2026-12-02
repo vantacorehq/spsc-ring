@@ -6,7 +6,7 @@ A bounded, single-producer/single-consumer ring buffer and a caller-backed bump 
 
 - Power-of-two capacity, with **all slots usable**
 - Monotonic wrapping cursors and acquire/release publication
-- Producer and consumer cursors isolated on separate cache lines
+- Producer and consumer cursors isolated on separate cache lines, with the slot array separately aligned
 - Single-item and bulk operations: `push`, `pop`, `pushSlice`, `popSlice`
 - No allocation on queue operations
 - `len` and `isEmpty` are observational snapshots, not synchronization primitives
@@ -38,7 +38,7 @@ The arena allocates from caller-owned backing storage, aligns the **absolute add
 
 ## Build and test
 
-Requires Zig 0.15.x.
+Requires Zig 0.17.1.
 
 ```sh
 zig build test
