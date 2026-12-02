@@ -18,8 +18,7 @@ jobs:
           tar -xJf zig.tar.xz
           echo "$PWD/zig-x86_64-linux-0.17.1" >> "$GITHUB_PATH"
       - run: zig version
-      - run: zig fmt --check src/main.zig
-      - run: zig test src/main.zig
+      - run: zig fmt --check build.zig src/root.zig src/main.zig
+      - run: zig test src/root.zig
       - run: zig build test
       - run: zig build
-      - run: zig build-exe src/main.zig -O ReleaseSafe -femit-bin=/tmp/spsc-ring
