@@ -4,8 +4,8 @@ const Allocator = std.mem.Allocator;
 
 /// Lock-free SPSC ring buffer (power-of-two capacity).
 pub fn RingBuffer(comptime T: type, comptime capacity: usize) type {
-    if (comptime !std.math.isPowerOfTwo(capacity)) {
-        @compileError("capacity must be a power of two");
+    if (comptime capacity < 2 or !std.math.isPowerOfTwo(capacity)) {
+        @compileError("capacity must be a power of two and at least 2");
     }
     return struct {
         const Self = @This();
@@ -90,10 +90,14 @@ pub const Arena = struct {
     fn alloc(ctx: *anyopaque, len: usize, alignment: std.mem.Alignment, _: usize) ?[*]u8 {
         const self: *Arena = @ptrCast(@alignCast(ctx));
         const align_amt = alignment.toByteUnits();
-        const aligned = std.mem.alignForward(usize, self.offset, align_amt);
-        if (aligned + len > self.buffer.len) return null;
+        if (align_amt == 0) return null;
+        const padded = @addWithOverflow(self.offset, align_amt - 1);
+        if (padded[1] != 0) return null;
+        const aligned = padded[0] & ~(align_amt - 1);
+        const end = @addWithOverflow(aligned, len);
+        if (end[1] != 0 or end[0] > self.buffer.len) return null;
         const ptr = self.buffer.ptr + aligned;
-        self.offset = aligned + len;
+        self.offset = end[0];
         return ptr;
     }
 
