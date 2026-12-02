@@ -1,54 +1,70 @@
-<p align="center">
-  <img src="https://img.shields.io/badge/LANGUAGE-Zig-F7A41D?style=for-the-badge&logo=zig" alt="Lang">
-  <img src="https://img.shields.io/badge/FALSE--SHARING-PROTECTED-FFFFFF?style=for-the-badge" alt="Cache">
-  <img src="https://img.shields.io/badge/ZERO--COPY-FRAMED-333333?style=for-the-badge" alt="ZeroCopy">
-</p>
-
 # spsc-ring
 
-**Low-latency lock-free SPSC ring** with framed zero-copy messages and hybrid waiting.
+A bounded, allocation-free single-producer / single-consumer ring buffer for Zig, plus a fixed-capacity bump arena.
 
-## Features
+The implementation uses acquire/release atomics to publish initialized slots and to prevent the producer from reusing a slot before the consumer has read it. It has no third-party dependencies.
 
-- **Cache-line isolation** — `head` / `tail` on separate lines
-- **Local index caching** — 2–4× less atomic traffic
-- **Acquire / Release** only
-- **Fixed-size API** — `push` / `pop` / `pushSlice` / `popSlice`
-- **Framed variable-length API** — `reserve(len) → []u8` + `commit(len)` (zero-copy)
-- **Hybrid wait** — short `spinLoopHint` then `std.Thread.Futex`
-- **Arena** with `reset()` + Debug poison
-
-## Example (framed zero-copy)
+## Ring buffer
 
 ```zig
-var fr = FramedRing(4096).init();
-if (fr.reserve(5)) |buf| {
-    @memcpy(buf, "hello");
-    fr.commit(5);
+const std = @import("std");
+const RingBuffer = @import("src/main.zig").RingBuffer;
+
+var queue = RingBuffer(u32, 1024).init();
+
+// Producer:
+if (!queue.push(42)) {
+    // Queue is full; apply backpressure or retry.
 }
-if (fr.read()) |msg| {
-    // msg is a direct slice into the ring — no copy
-    fr.advance(msg.len);
+
+// Consumer:
+if (queue.pop()) |value| {
+    std.debug.print("received {d}\n", .{value});
 }
 ```
 
-## Guarantees
+- `capacity` must be a power of two and at least 2.
+- One slot distinguishes full from empty, so usable capacity is `capacity - 1`.
+- `push` returns `false` when full; `pop` returns `null` when empty.
+- `pushSlice` and `popSlice` transfer as many elements as fit and return the count.
+- `len` is a concurrent snapshot, not a synchronization primitive.
+- The data structure is SPSC only. Do not use multiple producers or multiple consumers without external synchronization.
 
-| Property              | Guarantee                                      |
-|-----------------------|------------------------------------------------|
-| False sharing         | Full cache-line separation                     |
-| Ordering              | Acquire / Release                              |
-| Variable messages     | Framed + zero-copy reserve/commit              |
-| Waiting               | Spin → Futex (no 100 % CPU burn)               |
-| Dependencies          | Only Zig std                                   |
+## Bump arena
 
-## Build
+```zig
+const std = @import("std");
+const Arena = @import("src/main.zig").Arena;
 
-```bash
+var arena = try Arena.init(std.heap.page_allocator, 64 * 1024);
+defer arena.deinit();
+
+const allocator = arena.allocator();
+const bytes = try allocator.alloc(u8, 256);
+@memset(bytes, 0xA5);
+
+// Invalidates every allocation made from this arena.
+arena.reset();
+```
+
+The arena checks alignment and allocation-size arithmetic before advancing its cursor. Individual frees are no-ops; resizing is unsupported. Keep the `Arena` at a stable address while its allocator is in use, and do not use any allocation after `reset`.
+
+## Build and test
+
+Requires Zig 0.17.1.
+
+```sh
 zig build test
 zig build
+zig build-exe src/main.zig -O ReleaseSafe
 ```
+
+The test suite covers FIFO behavior, bulk transfers, full/empty transitions, wraparound, and arena exhaustion.
+
+## Scope
+
+This package currently provides the fixed-element SPSC queue and bump arena described above. It does not provide framed variable-length messages, blocking/futex waits, cache-line-padded indices, or a general multi-producer queue.
 
 ## License
 
-MIT
+MIT. See [LICENSE](LICENSE).
