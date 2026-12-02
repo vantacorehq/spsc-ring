@@ -4,7 +4,7 @@ pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
     const optimize = b.standardOptimizeOption(.{});
 
-    const exe = b.addExecutable.({
+    const exe = b.addExecutable(.{
         .name = "spsc-ring",
         .root_source_file = b.path("src/main.zig"),
         .target = target,
@@ -12,7 +12,7 @@ pub fn build(b: *std.Build) void {
     });
     b.installArtifact(exe);
 
-    const unit_tests = b.addTest.({
+    const unit_tests = b.addTest(.{
         .root_source_file = b.path("src/main.zig"),
         .target = target,
         .optimize = optimize,
