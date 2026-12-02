@@ -230,6 +230,36 @@ test "ring cursors occupy separate cache lines" {
     try std.testing.expectEqual(@as(usize, 0), buffer_addr % std.atomic.cache_line);
 }
 
+const StressRing = RingBuffer(u64, 256);
+
+fn stressProducer(ring: *StressRing, count: u64) void {
+    var value: u64 = 0;
+    while (value < count) {
+        if (ring.push(value)) value += 1;
+    }
+}
+
+fn stressConsumer(ring: *StressRing, count: u64, failed: *Atomic(bool)) void {
+    var expected: u64 = 0;
+    while (expected < count) {
+        if (ring.pop()) |value| {
+            if (value != expected) failed.store(true, .release);
+            expected += 1;
+        }
+    }
+}
+
+test "concurrent producer and consumer preserve sequence across wraparound" {
+    var ring = StressRing.init();
+    var failed = Atomic(bool).init(false);
+    const count: u64 = 100_000;
+    const producer = try std.Thread.spawn(.{}, stressProducer, .{ &ring, count });
+    const consumer = try std.Thread.spawn(.{}, stressConsumer, .{ &ring, count, &failed });
+    producer.join();
+    consumer.join();
+    try std.testing.expect(!failed.load(.acquire));
+    try std.testing.expect(ring.isEmpty());
+}
 test "arena aligns absolute addresses and tracks usage" {
     var arena = try Arena.init(std.testing.allocator, 512);
     defer arena.deinit();
