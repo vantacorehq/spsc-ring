@@ -17,7 +17,7 @@ pub fn RingBuffer(comptime T: type, comptime capacity: usize) type {
         const Self = @This();
         const mask: usize = capacity - 1;
 
-        buffer: [capacity]T = undefined,
+        buffer: [capacity]T align(std.atomic.cache_line) = undefined,
         head: Atomic(usize) align(std.atomic.cache_line) = Atomic(usize).init(0),
         tail: Atomic(usize) align(std.atomic.cache_line) = Atomic(usize).init(0),
 
@@ -136,9 +136,11 @@ pub const Arena = struct {
     fn alloc(ctx: *anyopaque, len: usize, alignment: std.mem.Alignment, _: usize) ?[*]u8 {
         const self: *Arena = @ptrCast(@alignCast(ctx));
         const alignment_bytes = alignment.toByteUnits();
+        if (alignment_bytes == 0) return null;
         const base = @intFromPtr(self.buffer.ptr);
         const current = std.math.add(usize, base, self.offset) catch return null;
-        const aligned_address = std.mem.alignForward(usize, current, alignment_bytes);
+        const padded = std.math.add(usize, current, alignment_bytes - 1) catch return null;
+        const aligned_address = padded & ~(alignment_bytes - 1);
         const aligned_offset = aligned_address - base;
         const end = std.math.add(usize, aligned_offset, len) catch return null;
         if (end > self.buffer.len) return null;
@@ -205,6 +207,8 @@ test "ring cursors occupy separate cache lines" {
     try std.testing.expectEqual(@as(usize, 0), head_addr % std.atomic.cache_line);
     try std.testing.expectEqual(@as(usize, 0), tail_addr % std.atomic.cache_line);
     try std.testing.expect(tail_addr - head_addr >= std.atomic.cache_line);
+    const buffer_addr = @intFromPtr(&rb.buffer);
+    try std.testing.expectEqual(@as(usize, 0), buffer_addr % std.atomic.cache_line);
 }
 
 test "arena aligns absolute addresses and tracks usage" {
