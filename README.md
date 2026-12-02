@@ -7,7 +7,7 @@ A bounded, single-producer/single-consumer ring buffer and a caller-backed bump 
 - Power-of-two capacity, with **all slots usable**
 - Monotonic wrapping cursors and acquire/release publication
 - Producer and consumer cursors isolated on separate cache lines, with the slot array separately aligned
-- Single-item and bulk operations: `push`, `pop`, `pushSlice`, `popSlice`
+- Single-item and bulk operations: `push`, `pop`, `pushSlice`, `popSlice`; each bulk operation snapshots the opposite cursor once and publishes one cursor update
 - No allocation on queue operations
 - `len` and `isEmpty` are observational snapshots, not synchronization primitives
 
@@ -45,7 +45,7 @@ zig build test
 zig build
 ```
 
-The tests cover full-capacity behavior, cursor wraparound, bulk operations, cache-line placement, absolute alignment, exhaustion, and arena reuse.
+The tests cover full-capacity behavior, cursor wraparound, FIFO ordering, bulk wraparound, concurrent producer/consumer sequence integrity, cache-line placement, absolute alignment, exhaustion, and arena reuse.
 
 ## License
 
