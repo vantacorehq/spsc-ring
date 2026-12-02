@@ -2,76 +2,101 @@ const std = @import("std");
 const Atomic = std.atomic.Value;
 const Allocator = std.mem.Allocator;
 
-/// Lock-free SPSC ring buffer (power-of-two capacity).
+/// Bounded single-producer/single-consumer ring buffer.
+///
+/// Exactly one thread may call push/pushSlice and exactly one other thread
+/// may call pop/popSlice. All slots are usable. Capacity must be a power of
+/// two and at least two. Concurrent reset or multiple producers/consumers
+/// are unsupported.
 pub fn RingBuffer(comptime T: type, comptime capacity: usize) type {
     if (comptime capacity < 2 or !std.math.isPowerOfTwo(capacity)) {
         @compileError("capacity must be a power of two and at least 2");
     }
+
     return struct {
         const Self = @This();
         const mask: usize = capacity - 1;
 
         buffer: [capacity]T = undefined,
-        head: Atomic(usize) = Atomic(usize).init(0),
-        tail: Atomic(usize) = Atomic(usize).init(0),
+        head: Atomic(usize) align(std.atomic.cache_line) = Atomic(usize).init(0),
+        tail: Atomic(usize) align(std.atomic.cache_line) = Atomic(usize).init(0),
 
         pub fn init() Self {
             return .{};
         }
 
+        /// Enqueue one item. Returns false when the queue is full.
         pub fn push(self: *Self, value: T) bool {
-            const head = self.head.load(.unordered);
-            const next = (head + 1) & mask;
-            if (next == self.tail.load(.acquire)) return false;
-            self.buffer[head] = value;
-            self.head.store(next, .release);
+            const head = self.head.load(.monotonic);
+            const tail = self.tail.load(.acquire);
+            if (head -% tail >= capacity) return false;
+
+            self.buffer[head & mask] = value;
+            self.head.store(head +% 1, .release);
             return true;
         }
 
+        /// Enqueue as many items as fit and return the number accepted.
         pub fn pushSlice(self: *Self, items: []const T) usize {
-            var n: usize = 0;
-            for (items) |v| {
-                if (!self.push(v)) break;
-                n += 1;
+            var count: usize = 0;
+            for (items) |item| {
+                if (!self.push(item)) break;
+                count += 1;
             }
-            return n;
+            return count;
         }
 
+        /// Dequeue one item, or return null when empty.
         pub fn pop(self: *Self) ?T {
-            const tail = self.tail.load(.unordered);
-            if (tail == self.head.load(.acquire)) return null;
-            const value = self.buffer[tail];
-            self.tail.store((tail + 1) & mask, .release);
+            const tail = self.tail.load(.monotonic);
+            const head = self.head.load(.acquire);
+            if (tail == head) return null;
+
+            const value = self.buffer[tail & mask];
+            self.tail.store(tail +% 1, .release);
             return value;
         }
 
+        /// Dequeue up to out.len items and return the number written.
         pub fn popSlice(self: *Self, out: []T) usize {
-            var n: usize = 0;
-            while (n < out.len) {
-                if (self.pop()) |v| {
-                    out[n] = v;
-                    n += 1;
-                } else break;
+            var count: usize = 0;
+            while (count < out.len) {
+                const value = self.pop() orelse break;
+                out[count] = value;
+                count += 1;
             }
-            return n;
+            return count;
         }
 
+        /// Best-effort occupancy snapshot; it may be stale under concurrency.
         pub fn len(self: *const Self) usize {
-            const h = self.head.load(.unordered);
-            const t = self.tail.load(.unordered);
-            return (h -% t) & mask;
+            const head = self.head.load(.acquire);
+            const tail = self.tail.load(.acquire);
+            return @min(head -% tail, capacity);
+        }
+
+        pub fn isEmpty(self: *const Self) bool {
+            return self.head.load(.acquire) == self.tail.load(.acquire);
         }
     };
 }
 
-/// Simple bump arena.
+/// Caller-backed, single-threaded bump arena.
+///
+/// Keep the Arena at a stable address after calling allocator(); the returned
+/// allocator stores a pointer to it. Individual frees and resizes are no-ops
+/// or unsupported; reset() invalidates all outstanding allocations.
 pub const Arena = struct {
     underlying: Allocator,
     buffer: []u8,
     offset: usize = 0,
 
-    pub fn init(u: Allocator, size: usize) !Arena {
-        return .{ .underlying = u, .buffer = try u.alloc(u8, size) };
+    pub fn init(underlying: Allocator, size: usize) !Arena {
+        if (size == 0) return error.InvalidSize;
+        return .{
+            .underlying = underlying,
+            .buffer = try underlying.alloc(u8, size),
+        };
     }
 
     pub fn deinit(self: *Arena) void {
@@ -79,96 +104,146 @@ pub const Arena = struct {
         self.* = undefined;
     }
 
+    /// Invalidates every outstanding allocation. Does not clear memory.
     pub fn reset(self: *Arena) void {
         self.offset = 0;
     }
 
+    pub fn used(self: *const Arena) usize {
+        return self.offset;
+    }
+
+    pub fn capacity(self: *const Arena) usize {
+        return self.buffer.len;
+    }
+
+    pub fn remaining(self: *const Arena) usize {
+        return self.buffer.len - self.offset;
+    }
+
     pub fn allocator(self: *Arena) Allocator {
-        return .{ .ptr = self, .vtable = &.{ .alloc = alloc, .resize = resize, .free = free, .remap = remap } };
+        return .{
+            .ptr = self,
+            .vtable = &.{
+                .alloc = alloc,
+                .resize = resize,
+                .remap = remap,
+                .free = free,
+            },
+        };
     }
 
     fn alloc(ctx: *anyopaque, len: usize, alignment: std.mem.Alignment, _: usize) ?[*]u8 {
         const self: *Arena = @ptrCast(@alignCast(ctx));
-        const align_amt = alignment.toByteUnits();
-        if (align_amt == 0) return null;
-        const padded = @addWithOverflow(self.offset, align_amt - 1);
-        if (padded[1] != 0) return null;
-        const aligned = padded[0] & ~(align_amt - 1);
-        const end = @addWithOverflow(aligned, len);
-        if (end[1] != 0 or end[0] > self.buffer.len) return null;
-        const ptr = self.buffer.ptr + aligned;
-        self.offset = end[0];
-        return ptr;
+        const alignment_bytes = alignment.toByteUnits();
+        const base = @intFromPtr(self.buffer.ptr);
+        const current = std.math.add(usize, base, self.offset) catch return null;
+        const aligned_address = std.mem.alignForward(usize, current, alignment_bytes);
+        const aligned_offset = aligned_address - base;
+        const end = std.math.add(usize, aligned_offset, len) catch return null;
+        if (end > self.buffer.len) return null;
+
+        self.offset = end;
+        return @ptrFromInt(aligned_address);
     }
 
     fn resize(_: *anyopaque, _: []u8, _: std.mem.Alignment, _: usize, _: usize) bool {
         return false;
     }
 
-    fn free(_: *anyopaque, _: []u8, _: std.mem.Alignment, _: usize) void {}
-
     fn remap(_: *anyopaque, _: []u8, _: std.mem.Alignment, _: usize, _: usize) ?[*]u8 {
         return null;
     }
+
+    fn free(_: *anyopaque, _: []u8, _: std.mem.Alignment, _: usize) void {}
 };
 
-test "ring basic" {
-    var rb = RingBuffer(u32, 16).init();
+test "ring uses every slot and preserves FIFO order" {
+    var rb = RingBuffer(u32, 4).init();
     try std.testing.expect(rb.push(10));
     try std.testing.expect(rb.push(20));
+    try std.testing.expect(rb.push(30));
+    try std.testing.expect(rb.push(40));
+    try std.testing.expect(!rb.push(50));
+    try std.testing.expectEqual(@as(usize, 4), rb.len());
     try std.testing.expectEqual(@as(?u32, 10), rb.pop());
     try std.testing.expectEqual(@as(?u32, 20), rb.pop());
-    try std.testing.expect(rb.pop() == null);
+    try std.testing.expectEqual(@as(?u32, 30), rb.pop());
+    try std.testing.expectEqual(@as(?u32, 40), rb.pop());
+    try std.testing.expectEqual(@as(?u32, null), rb.pop());
 }
 
-test "ring capacity and wraparound" {
-    var rb = RingBuffer(u32, 4).init();
+test "ring wraps monotonic cursors" {
+    var rb = RingBuffer(u8, 2).init();
+    const start = std.math.maxInt(usize) - 1;
+    rb.head.store(start, .monotonic);
+    rb.tail.store(start, .monotonic);
+
     try std.testing.expect(rb.push(1));
     try std.testing.expect(rb.push(2));
-    try std.testing.expect(rb.push(3));
-    try std.testing.expect(!rb.push(4));
-    try std.testing.expectEqual(@as(?u32, 1), rb.pop());
-    try std.testing.expect(rb.push(4));
-    try std.testing.expectEqual(@as(?u32, 2), rb.pop());
-    try std.testing.expectEqual(@as(?u32, 3), rb.pop());
-    try std.testing.expectEqual(@as(?u32, 4), rb.pop());
+    try std.testing.expect(!rb.push(3));
+    try std.testing.expectEqual(@as(?u8, 1), rb.pop());
+    try std.testing.expectEqual(@as(?u8, 2), rb.pop());
     try std.testing.expect(rb.pop() == null);
 }
 
-test "arena rejects oversized allocation without wrapping" {
+test "bulk operations preserve order and report partial progress" {
+    var rb = RingBuffer(u32, 4).init();
+    try std.testing.expectEqual(@as(usize, 4), rb.pushSlice(&.{ 1, 2, 3, 4 }));
+    try std.testing.expectEqual(@as(usize, 0), rb.pushSlice(&.{5}));
+    var out: [3]u32 = undefined;
+    try std.testing.expectEqual(@as(usize, 3), rb.popSlice(&out));
+    try std.testing.expectEqualSlices(u32, &.{ 1, 2, 3 }, &out);
+    try std.testing.expectEqual(@as(?u32, 4), rb.pop());
+}
+
+test "ring cursors occupy separate cache lines" {
+    const Rb = RingBuffer(u8, 8);
+    var rb = Rb.init();
+    const head_addr = @intFromPtr(&rb.head);
+    const tail_addr = @intFromPtr(&rb.tail);
+    try std.testing.expectEqual(@as(usize, 0), head_addr % std.atomic.cache_line);
+    try std.testing.expectEqual(@as(usize, 0), tail_addr % std.atomic.cache_line);
+    try std.testing.expect(tail_addr - head_addr >= std.atomic.cache_line);
+}
+
+test "arena aligns absolute addresses and tracks usage" {
+    var arena = try Arena.init(std.testing.allocator, 512);
+    defer arena.deinit();
+
+    const a = arena.allocator();
+    const bytes = try a.alignedAlloc(u8, .@"64", 17);
+    try std.testing.expectEqual(@as(usize, 0), @intFromPtr(bytes.ptr) % 64);
+    try std.testing.expect(arena.used() >= 17);
+    try std.testing.expect(arena.used() <= 17 + 63);
+
+    const aligned = try a.alignedAlloc(u8, .@"64", 8);
+    try std.testing.expectEqual(@as(usize, 0), @intFromPtr(aligned.ptr) % 64);
+}
+
+test "arena exhaustion reset and zero-size validation" {
+    try std.testing.expectError(error.InvalidSize, Arena.init(std.testing.allocator, 0));
+
     var arena = try Arena.init(std.testing.allocator, 64);
     defer arena.deinit();
-    const allocator = arena.allocator();
-    try std.testing.expectError(error.OutOfMemory, allocator.alloc(u8, std.math.maxInt(usize)));
-    try std.testing.expectError(error.OutOfMemory, allocator.alloc(u8, 65));
-}
-
-test "ring bulk" {
-    var rb = RingBuffer(u32, 16).init();
-    const n = rb.pushSlice(&[_]u32{ 1, 2, 3, 4 });
-    try std.testing.expectEqual(@as(usize, 4), n);
-    var out: [4]u32 = undefined;
-    try std.testing.expectEqual(@as(usize, 4), rb.popSlice(&out));
-    try std.testing.expectEqual(@as(u32, 1), out[0]);
-    try std.testing.expectEqual(@as(u32, 4), out[3]);
-}
-
-test "arena" {
-    var arena = try Arena.init(std.testing.allocator, 1024);
-    defer arena.deinit();
     const a = arena.allocator();
-    const s = try a.alloc(u8, 64);
-    @memset(s, 0x11);
-    try std.testing.expect(s[0] == 0x11);
+    const first = try a.alloc(u8, 64);
+    first[0] = 0xA5;
+    try std.testing.expectError(error.OutOfMemory, a.alloc(u8, 1));
+
     arena.reset();
+    const reused = try a.alloc(u8, 64);
+    try std.testing.expectEqual(first.ptr, reused.ptr);
+    try std.testing.expectEqual(@as(usize, 64), arena.used());
+    try std.testing.expectEqual(@as(usize, 0), arena.remaining());
 }
 
 pub fn main(_: std.process.Init) void {
     std.debug.print("spsc-ring ready\n", .{});
     var rb = RingBuffer(u64, 32).init();
-    _ = rb.pushSlice(&[_]u64{ 7, 8, 9 });
-    while (rb.pop()) |v| {
-        std.debug.print("{d} ", .{v});
+    _ = rb.pushSlice(&.{ 7, 8, 9 });
+    while (rb.pop()) |value| {
+        std.debug.print("{d} ", .{value});
     }
     std.debug.print("\n", .{});
 }
