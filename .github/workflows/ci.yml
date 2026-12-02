@@ -11,7 +11,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: Install Zig 0.17.1
         run: |
           curl --fail --location --retry 3 -o zig.tar.xz https://ziglang.org/download/0.17.1/zig-x86_64-linux-0.17.1.tar.xz
@@ -20,4 +20,6 @@ jobs:
       - run: zig version
       - run: zig fmt --check src/main.zig
       - run: zig test src/main.zig
+      - run: zig build test
+      - run: zig build
       - run: zig build-exe src/main.zig -O ReleaseSafe -femit-bin=/tmp/spsc-ring
