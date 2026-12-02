@@ -1,70 +1,52 @@
 # spsc-ring
 
-A bounded, allocation-free single-producer / single-consumer ring buffer for Zig, plus a fixed-capacity bump arena.
-
-The implementation uses acquire/release atomics to publish initialized slots and to prevent the producer from reusing a slot before the consumer has read it. It has no third-party dependencies.
+A bounded, single-producer/single-consumer ring buffer and a caller-backed bump arena, implemented in Zig.
 
 ## Ring buffer
 
-```zig
-const std = @import("std");
-const RingBuffer = @import("src/main.zig").RingBuffer;
+- Power-of-two capacity, with **all slots usable**
+- Monotonic wrapping cursors and acquire/release publication
+- Producer and consumer cursors isolated on separate cache lines
+- Single-item and bulk operations: `push`, `pop`, `pushSlice`, `popSlice`
+- No allocation on queue operations
+- `len` and `isEmpty` are observational snapshots, not synchronization primitives
 
-var queue = RingBuffer(u32, 1024).init();
+The queue is strictly SPSC: exactly one producer and one consumer may access it concurrently. MPSC/MPMC use, concurrent reset, and concurrent destruction are unsupported. Atomic lock-freedom depends on the target and compiler.
 
-// Producer:
-if (!queue.push(42)) {
-    // Queue is full; apply backpressure or retry.
-}
-
-// Consumer:
-if (queue.pop()) |value| {
-    std.debug.print("received {d}\n", .{value});
-}
-```
-
-- `capacity` must be a power of two and at least 2.
-- One slot distinguishes full from empty, so usable capacity is `capacity - 1`.
-- `push` returns `false` when full; `pop` returns `null` when empty.
-- `pushSlice` and `popSlice` transfer as many elements as fit and return the count.
-- `len` is a concurrent snapshot, not a synchronization primitive.
-- The data structure is SPSC only. Do not use multiple producers or multiple consumers without external synchronization.
-
-## Bump arena
+## Example
 
 ```zig
 const std = @import("std");
-const Arena = @import("src/main.zig").Arena;
+const queue = @import("spsc_ring");
 
-var arena = try Arena.init(std.heap.page_allocator, 64 * 1024);
-defer arena.deinit();
+var ring = queue.RingBuffer(u64, 1024).init();
 
-const allocator = arena.allocator();
-const bytes = try allocator.alloc(u8, 256);
-@memset(bytes, 0xA5);
-
-// Invalidates every allocation made from this arena.
-arena.reset();
+if (!ring.push(42)) return error.QueueFull;
+const value = ring.pop() orelse return error.QueueEmpty;
+std.debug.print("{d}\n", .{value});
 ```
 
-The arena checks alignment and allocation-size arithmetic before advancing its cursor. Individual frees are no-ops; resizing is unsupported. Keep the `Arena` at a stable address while its allocator is in use, and do not use any allocation after `reset`.
+## Arena
+
+The arena allocates from caller-owned backing storage, aligns the **absolute address** of each allocation, and supports bulk invalidation through `reset()`.
+
+- Single-threaded; no internal synchronization
+- Keep the arena at a stable address after obtaining its allocator
+- Individual frees and resizes do not reclaim storage
+- `reset()` invalidates every outstanding allocation
+- A zero-byte backing region is rejected
 
 ## Build and test
 
-Requires Zig 0.17.1.
+Requires Zig 0.15.x.
 
 ```sh
 zig build test
 zig build
-zig build-exe src/main.zig -O ReleaseSafe
 ```
 
-The test suite covers FIFO behavior, bulk transfers, full/empty transitions, wraparound, and arena exhaustion.
-
-## Scope
-
-This package currently provides the fixed-element SPSC queue and bump arena described above. It does not provide framed variable-length messages, blocking/futex waits, cache-line-padded indices, or a general multi-producer queue.
+The tests cover full-capacity behavior, cursor wraparound, bulk operations, cache-line placement, absolute alignment, exhaustion, and arena reuse.
 
 ## License
 
-MIT. See [LICENSE](LICENSE).
+MIT
