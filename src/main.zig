@@ -121,6 +121,28 @@ test "ring basic" {
     try std.testing.expect(rb.pop() == null);
 }
 
+test "ring capacity and wraparound" {
+    var rb = RingBuffer(u32, 4).init();
+    try std.testing.expect(rb.push(1));
+    try std.testing.expect(rb.push(2));
+    try std.testing.expect(rb.push(3));
+    try std.testing.expect(!rb.push(4));
+    try std.testing.expectEqual(@as(?u32, 1), rb.pop());
+    try std.testing.expect(rb.push(4));
+    try std.testing.expectEqual(@as(?u32, 2), rb.pop());
+    try std.testing.expectEqual(@as(?u32, 3), rb.pop());
+    try std.testing.expectEqual(@as(?u32, 4), rb.pop());
+    try std.testing.expect(rb.pop() == null);
+}
+
+test "arena rejects oversized allocation without wrapping" {
+    var arena = try Arena.init(std.testing.allocator, 64);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    try std.testing.expectError(error.OutOfMemory, allocator.alloc(u8, std.math.maxInt(usize)));
+    try std.testing.expectError(error.OutOfMemory, allocator.alloc(u8, 65));
+}
+
 test "ring bulk" {
     var rb = RingBuffer(u32, 16).init();
     const n = rb.pushSlice(&[_]u32{ 1, 2, 3, 4 });
