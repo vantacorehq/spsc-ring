@@ -197,6 +197,20 @@ test "ring wraps monotonic cursors" {
     try std.testing.expect(rb.pop() == null);
 }
 
+test "bulk operations preserve order across usize cursor wrap" {
+    var rb = RingBuffer(u8, 4).init();
+    const start = std.math.maxInt(usize) - 1;
+    rb.head.store(start, .monotonic);
+    rb.tail.store(start, .monotonic);
+
+    try std.testing.expectEqual(@as(usize, 4), rb.pushSlice(&.{ 1, 2, 3, 4 }));
+    try std.testing.expectEqual(@as(usize, 4), rb.len());
+    var out: [4]u8 = undefined;
+    try std.testing.expectEqual(@as(usize, 4), rb.popSlice(&out));
+    try std.testing.expectEqualSlices(u8, &.{ 1, 2, 3, 4 }, &out);
+    try std.testing.expect(rb.isEmpty());
+}
+
 test "bulk operations preserve order and report partial progress" {
     var rb = RingBuffer(u32, 4).init();
     try std.testing.expectEqual(@as(usize, 4), rb.pushSlice(&.{ 1, 2, 3, 4 }));
